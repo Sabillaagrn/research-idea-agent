@@ -591,6 +591,22 @@ Assess the idea against these papers. Write in Bahasa Indonesia. Return JSON:
 """
 
 
+def _extract_ideas(data) -> List[Dict]:
+    """Terima berbagai bentuk JSON dari LLM: {"ideas": [...]}, [...], atau {"x": [...]}."""
+    if isinstance(data, dict):
+        data = data.get("ideas") or next(
+            (v for v in data.values() if isinstance(v, list) and v and isinstance(v[0], dict)), [data])
+    if not isinstance(data, list):
+        return []
+    ideas = []
+    for d in data:
+        if isinstance(d, dict) and (d.get("title_id") or d.get("title_en")):
+            if isinstance(d.get("first_steps"), str):
+                d["first_steps"] = [d["first_steps"]]
+            ideas.append(d)
+    return ideas
+
+
 def _papers_block(papers: List[Dict], n_chars: int = 350) -> str:
     return "\n".join(f"[{i}] {p['title']} ({p['year']}, {p['category']}): {snippet(p['abstract'], n_chars)}"
                      for i, p in enumerate(papers, 1))
@@ -680,6 +696,8 @@ class ResearchIdeaAgent:
         if self.llm.available and (expand or looks_indonesian(text)):
             try:
                 r = self.llm.generate_json(PROMPT_UNDERSTAND.format(text=text), temperature=0.2)
+                if isinstance(r, list):
+                    r = r[0] if r and isinstance(r[0], dict) else {}
                 qs = [q for q in r.get("search_queries", []) if isinstance(q, str) and q.strip()][:3]
                 if r.get("topic_en") and qs:
                     return {"topic_en": r["topic_en"], "queries": qs,
@@ -741,7 +759,7 @@ class ResearchIdeaAgent:
                     gaps="\n".join(f"- (paper {num_of.get(g['link'], '?')}) {g['sentence']}"
                                    for g in gaps) or "-",
                     clusters="\n".join(f"- {c['label']} ({c['size']} papers)" for c in clusters) or "-")
-                ideas = self.llm.generate_json(prompt, temperature=0.8).get("ideas", [])[:n_ideas]
+                ideas = _extract_ideas(self.llm.generate_json(prompt, temperature=0.8))[:n_ideas]
             except Exception as e:
                 llm_error = str(e)
         if not ideas:
@@ -756,7 +774,14 @@ class ResearchIdeaAgent:
             for p in refs:
                 p["snippet"] = snippet(p["abstract"])
             idea["references"] = refs
-            nums = [n for n in idea.get("based_on", []) if isinstance(n, int) and 1 <= n <= len(context)]
+            nums = []
+            for n in idea.get("based_on") or []:
+                try:
+                    n = int(str(n).strip("[]# "))
+                except ValueError:
+                    continue
+                if 1 <= n <= len(context) and n not in nums:
+                    nums.append(n)
             idea["based_on_papers"] = [{"n": n, "title": context[n - 1]["title"],
                                         "link": context[n - 1]["link"]} for n in nums]
 
@@ -820,6 +845,8 @@ class ResearchIdeaAgent:
                 feedback = self.llm.generate_json(PROMPT_FEEDBACK.format(
                     idea=text, field=field_name(cls[0][0]), papers=_papers_block(papers, 300)),
                     temperature=0.4)
+                if isinstance(feedback, list):
+                    feedback = feedback[0] if feedback and isinstance(feedback[0], dict) else None
             except Exception as e:
                 self.llm.last_error = str(e)
         return {
