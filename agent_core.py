@@ -375,7 +375,7 @@ def search_papers(queries: List[str], per_query: int = 20, log=print) -> Tuple[L
     try:
         papers = search_arxiv_multi(queries, per_query=per_query)
     except Exception as e:
-        log(f"arXiv gagal ({type(e).__name__}: {str(e)[:120]}) → beralih ke OpenAlex")
+        log(f"arXiv tidak dapat diakses ({str(e)[:100]}); beralih ke OpenAlex")
     if len(papers) < 8:
         seen = {p["link"] for p in papers}
         for q in queries:
@@ -730,7 +730,7 @@ class ResearchIdeaAgent:
             if progress:
                 progress(msg)
 
-        step("1/5 Memahami topik & menyusun query pencarian…")
+        step("1/5 Memahami topik dan menyusun query pencarian…")
         u = self.understand(interest)
         topic = u["topic_en"]
 
@@ -742,7 +742,7 @@ class ResearchIdeaAgent:
         ranked = rank_papers(topic, candidates, top_n=None)
         relevant = [p for p in ranked if p["similarity"] > 0][:40] or ranked[:40]
 
-        step(f"3/5 {len(candidates)} paper ({paper_source}) → memetakan sub-topik & research gap…", "search")
+        step(f"3/5 Memetakan sub-topik dan celah penelitian dari {len(candidates)} paper ({paper_source})…", "search")
         clusters = cluster_papers(relevant)
         gaps = mine_research_gaps(topic, relevant[:30], top_k=8)
         years = [int(p["year"]) for p in relevant if p["year"].isdigit()]
@@ -765,7 +765,7 @@ class ResearchIdeaAgent:
         if not ideas:
             ideas, idea_source = self._template_ideas(topic, gaps, clusters, context, n_ideas), "template"
 
-        step("5/5 Mengklasifikasi bidang & memilih referensi tiap ide…", "llm_ideas")
+        step("5/5 Menentukan bidang dan memilih referensi untuk tiap ide…", "llm_ideas")
         for idea in ideas:
             text = idea.get("summary_en") or idea.get("title_en") or idea.get("title_id", "")
             idea["classification"] = self.classify_summary(text)
@@ -785,7 +785,7 @@ class ResearchIdeaAgent:
             idea["based_on_papers"] = [{"n": n, "title": context[n - 1]["title"],
                                         "link": context[n - 1]["link"]} for n in nums]
 
-        step("Selesai ✔", "classify_refs")
+        step("Selesai", "classify_refs")
         return {
             "timings": timings, "paper_source": paper_source,
             "interest": interest, "topic_en": topic, "language": u["language"],
