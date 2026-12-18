@@ -1,0 +1,36 @@
+{
+  "best_model": "tfidf_lr",
+  "bilstm_classes": [
+    "cs.*",
+    "econ.*",
+    "eess.*",
+    "math.*",
+    "physics.*",
+    "q-bio.*",
+    "q-fin.*",
+    "stat.*"
+  ],
+  "max_len": 125,
+  "metrics": {
+    "TF-IDF + LR": {
+      "accuracy": 0.8164,
+      "precision_macro": 0.8316,
+      "recall_macro": 0.8164,
+      "f1_macro": 0.8075,
+      "idea_set_acc": 0.675,
+      "train_time_s": 82.3935,
+      "infer_ms_per_doc": 0.1455
+    },
+    "Word2Vec + BiLSTM": {
+      "accuracy": 0.7798,
+      "precision_macro": 0.7934,
+      "recall_macro": 0.7798,
+      "f1_macro": 0.7722,
+      "idea_set_acc": 0.725,
+      "train_time_s": 69.4215,
+      "infer_ms_per_doc": 0.2241
+    }
+  },
+  "dataset": "Voice49/arXiv-Abstract-Label-20k",
+  "sklearn_version": "1.6.1"
+}
