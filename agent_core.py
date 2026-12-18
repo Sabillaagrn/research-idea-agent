@@ -182,12 +182,21 @@ class GeminiLLM:
         errors = []
         for model in self.candidate_models():
             url = f"{GEMINI_BASE}/models/{model}:generateContent"
-            for attempt in range(retries + 1):
+            # Matikan / kecilkan mode "thinking" agar respons cepat
+            b = json.loads(json.dumps(body))
+            if "2.5" in model:
+                b["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0 if "pro" not in model else 128}
+            elif re.search(r"gemini-[3-9]", model):
+                b["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
+            for attempt in range(retries + 2):
                 try:
-                    resp = requests.post(url, headers=self._headers(), json=body, timeout=90)
+                    resp = requests.post(url, headers=self._headers(), json=b, timeout=(10, 75))
                 except requests.RequestException as e:
                     errors.append(f"{model}: {e}")
                     break
+                if resp.status_code == 400 and "thinkingConfig" in b["generationConfig"]:
+                    b["generationConfig"].pop("thinkingConfig")   # model tidak mendukung -> ulangi tanpa
+                    continue
                 if resp.status_code in (500, 503) and attempt < retries:
                     time.sleep(4)
                     continue
@@ -268,6 +277,7 @@ def parse_arxiv_feed(xml_text: str) -> List[Dict]:
             "field": arxiv_category_to_field(cat) if cat else "",
             "link": re.sub(r"v\d+$", "", link.replace("http://", "https://")),
             "abstract": _SPACES.sub(" ", (e.findtext(f"{ATOM}summary") or "")).strip(),
+            "source": "arXiv",
         })
     return papers
 
@@ -289,10 +299,80 @@ def arxiv_request(search_query: str, max_results: int = 30, sort_by: str = "rele
     params = {"search_query": search_query, "start": 0, "max_results": max_results,
               "sortBy": sort_by, "sortOrder": "descending"}
     headers = {"User-Agent": "ResearchIdeaExplorationAgent/2.0 (student project)"}
-    resp = requests.get(ARXIV_API, params=params, headers=headers, timeout=30)
-    _last_arxiv_call[0] = time.time()
+    for attempt in range(2):
+        resp = requests.get(ARXIV_API, params=params, headers=headers, timeout=(8, 20))
+        _last_arxiv_call[0] = time.time()
+        if resp.status_code in (429, 503) and attempt == 0:
+            time.sleep(5)
+            continue
+        resp.raise_for_status()
+        return parse_arxiv_feed(resp.text)
+    return []
+
+
+# ---- OpenAlex: sumber cadangan bila arXiv lambat/menolak (gratis, tanpa key) ----
+OPENALEX_API = "https://api.openalex.org/works"
+OPENALEX_FIELD_MAP = {
+    "Computer Science": "cs", "Economics, Econometrics and Finance": "econ",
+    "Engineering": "eess", "Mathematics": "math", "Physics and Astronomy": "physics",
+    "Biochemistry, Genetics and Molecular Biology": "q-bio", "Neuroscience": "q-bio",
+    "Agricultural and Biological Sciences": "q-bio", "Immunology and Microbiology": "q-bio",
+}
+
+
+def _inverted_to_text(inv: Optional[Dict]) -> str:
+    if not inv:
+        return ""
+    pos = [(i, w) for w, idxs in inv.items() for i in idxs]
+    return " ".join(w for _, w in sorted(pos))
+
+
+def openalex_search(query: str, max_results: int = 25) -> List[Dict]:
+    params = {"search": query, "per-page": min(max_results, 50), "filter": "has_abstract:true",
+              "select": "id,doi,display_name,publication_year,authorships,primary_location,"
+                        "primary_topic,abstract_inverted_index",
+              "mailto": "research-idea-agent@example.com"}
+    resp = requests.get(OPENALEX_API, params=params, timeout=(8, 20))
     resp.raise_for_status()
-    return parse_arxiv_feed(resp.text)
+    papers = []
+    for w in resp.json().get("results", []):
+        title = _SPACES.sub(" ", w.get("display_name") or "").strip()
+        abstract = _inverted_to_text(w.get("abstract_inverted_index"))
+        if not title or not abstract:
+            continue
+        loc = w.get("primary_location") or {}
+        link = w.get("doi") or loc.get("landing_page_url") or w.get("id", "")
+        topic_field = ((w.get("primary_topic") or {}).get("field") or {}).get("display_name", "")
+        papers.append({
+            "title": title,
+            "authors": [(a.get("author") or {}).get("display_name", "") for a in w.get("authorships", [])],
+            "year": str(w.get("publication_year") or ""),
+            "category": topic_field or "OpenAlex",
+            "field": OPENALEX_FIELD_MAP.get(topic_field, ""),
+            "link": link, "abstract": abstract, "source": "OpenAlex",
+        })
+    return papers
+
+
+def search_papers(queries: List[str], per_query: int = 20, log=print) -> Tuple[List[Dict], str]:
+    """arXiv dulu; bila gagal atau hasil < 8, lengkapi dengan OpenAlex."""
+    papers = []
+    try:
+        papers = search_arxiv_multi(queries, per_query=per_query)
+    except Exception as e:
+        log(f"arXiv gagal ({type(e).__name__}: {str(e)[:120]}) → beralih ke OpenAlex")
+    if len(papers) < 8:
+        seen = {p["link"] for p in papers}
+        for q in queries:
+            try:
+                for p in openalex_search(q, per_query):
+                    if p["link"] not in seen:
+                        seen.add(p["link"]); papers.append(p)
+            except Exception as e:
+                log(f"OpenAlex gagal untuk '{q}': {str(e)[:120]}")
+    srcs = {p.get("source", "arXiv") for p in papers}
+    source = " + ".join(sorted(srcs)) if srcs else "-"
+    return papers, source
 
 
 def search_arxiv(keywords: List[str], max_results: int = 40) -> List[Dict]:
@@ -307,16 +387,20 @@ def search_arxiv(keywords: List[str], max_results: int = 40) -> List[Dict]:
     return list(found.values())
 
 
-def search_arxiv_multi(queries: List[str], per_query: int = 25) -> List[Dict]:
-    """Mode cari ide: beberapa query (masing-masing frasa -> AND kata)."""
+def search_arxiv_multi(queries: List[str], per_query: int = 25, budget_s: float = 30) -> List[Dict]:
+    """Mode cari ide: beberapa query (masing-masing frasa -> AND kata).
+    Berhenti bila total waktu melewati budget_s (server arXiv sedang lambat)."""
     found: Dict[str, Dict] = {}
+    t0 = time.time()
     for q in queries:
+        if time.time() - t0 > budget_s:
+            break
         words = list(dict.fromkeys(w for w in clean_text(q).split() if w not in STOPWORDS))
         if not words:
             continue
         for p in arxiv_request(build_arxiv_query(words, "and"), per_query):
             found.setdefault(p["link"], p)
-    if len(found) < 10 and queries:   # fallback lebih longgar
+    if len(found) < 10 and queries and time.time() - t0 < budget_s:   # fallback lebih longgar
         words = list(dict.fromkeys(w for q in queries for w in tokenize(q)))[:6]
         for p in arxiv_request(build_arxiv_query(words, "or"), 40):
             found.setdefault(p["link"], p)
@@ -596,26 +680,36 @@ class ResearchIdeaAgent:
     # ------------------------------------------------- MODE 1: cari ide
     def explore(self, interest: str, n_ideas: int = 3, constraints: str = "-",
                 level: str = "S1 (skripsi)", progress=None) -> Dict:
-        def step(msg):
+        t0 = time.time()
+        timings, _last = {}, [t0]
+
+        def step(msg, key=None):
+            now = time.time()
+            if key:
+                timings[key] = round(now - _last[0], 1)
+            _last[0] = now
+            print(f"[agent] {msg} (+{now - t0:.1f}s)", flush=True)
             if progress:
                 progress(msg)
 
-        t0 = time.time()
-        step("Memahami topik & menyusun query pencarian…")
+        step("1/5 Memahami topik & menyusun query pencarian…")
         u = self.understand(interest)
         topic = u["topic_en"]
 
-        step("Mengambil paper dari arXiv…")
-        candidates = search_arxiv_multi(u["queries"], per_query=25)
+        step(f"2/5 Mencari paper: {', '.join(u['queries'])}…", "understand")
+        candidates, paper_source = search_papers(u["queries"], per_query=20, log=step)
+        if not candidates:
+            raise RuntimeError("Tidak ada paper yang berhasil diambil dari arXiv maupun OpenAlex. "
+                               "Coba lagi beberapa saat lagi atau ubah topik.")
         ranked = rank_papers(topic, candidates, top_n=None)
         relevant = [p for p in ranked if p["similarity"] > 0][:40] or ranked[:40]
 
-        step("Memetakan sub-topik & mengekstrak research gap…")
+        step(f"3/5 {len(candidates)} paper ({paper_source}) → memetakan sub-topik & research gap…", "search")
         clusters = cluster_papers(relevant)
         gaps = mine_research_gaps(topic, relevant[:30], top_k=8)
         years = [int(p["year"]) for p in relevant if p["year"].isdigit()]
 
-        step("Menyusun kandidat ide penelitian…")
+        step("4/5 Menyusun kandidat ide penelitian dengan LLM…", "analysis")
         context = relevant[:15]
         ideas, idea_source, llm_error = [], "llm", None
         if self.llm.available and context:
@@ -633,7 +727,7 @@ class ResearchIdeaAgent:
         if not ideas:
             ideas, idea_source = self._template_ideas(topic, gaps, clusters, context, n_ideas), "template"
 
-        step("Mengklasifikasi bidang & mencari referensi untuk tiap ide…")
+        step("5/5 Mengklasifikasi bidang & memilih referensi tiap ide…", "llm_ideas")
         for idea in ideas:
             text = idea.get("summary_en") or idea.get("title_en") or idea.get("title_id", "")
             idea["classification"] = self.classify_summary(text)
@@ -646,7 +740,9 @@ class ResearchIdeaAgent:
             idea["based_on_papers"] = [{"n": n, "title": context[n - 1]["title"],
                                         "link": context[n - 1]["link"]} for n in nums]
 
+        step("Selesai ✔", "classify_refs")
         return {
+            "timings": timings, "paper_source": paper_source,
             "interest": interest, "topic_en": topic, "language": u["language"],
             "queries": u["queries"], "understand_source": u["source"],
             "n_candidates": len(candidates), "n_relevant": len(relevant),
@@ -688,7 +784,13 @@ class ResearchIdeaAgent:
         try:
             candidates = search_arxiv(keywords, max_results=40)
         except Exception as e:
-            candidates, error = [], str(e)
+            candidates, error = [], f"arXiv: {e}"
+        if len(candidates) < 5:
+            try:
+                candidates += openalex_search(" ".join(keywords[:4]), 30)
+                error = None if candidates else error
+            except Exception as e:
+                error = (error or "") + f" | OpenAlex: {e}"
         papers = rank_papers(text, candidates, top_n=n_papers)
         for p in papers:
             p["snippet"] = snippet(p["abstract"])
