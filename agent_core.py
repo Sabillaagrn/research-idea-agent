@@ -73,7 +73,8 @@ STOPWORDS = set(ENGLISH_STOP_WORDS) | {
     "paper", "propose", "proposed", "study", "research", "approach", "method", "methods",
     "result", "results", "using", "based", "use", "used", "new", "want", "build", "make",
     "idea", "ideas", "help", "develop", "developing", "show", "work", "also", "thesis",
-    "project", "like", "et", "al",
+    "project", "like", "et", "al", "chapter", "book", "article", "review", "literature",
+    "survey", "overview", "study", "studies", "findings", "paper", "authors", "discusses",
 }
 _URL = re.compile(r"https?://\S+|www\.\S+")
 _MATH = re.compile(r"\$[^$]*\$")
@@ -127,11 +128,12 @@ class GeminiLLM:
     model 'flash' stabil terbaru yang mendukung generateContent untuk API key ini.
     Bisa dipaksa dengan env GEMINI_MODEL."""
 
-    _EXCLUDE = ("image", "tts", "audio", "live", "embedding", "vision", "learnlm", "gemma")
+    _EXCLUDE = ("image", "tts", "audio", "live", "embedding", "vision", "learnlm", "gemma", "8b")
+    read_timeout = 45
 
     def __init__(self, api_key: Optional[str], model: Optional[str] = None):
         self.api_key = (api_key or "").strip()
-        self.model = model or os.environ.get("GEMINI_MODEL") or None
+        self.model = model or None
         self.last_error: Optional[str] = None
 
     @property
@@ -143,10 +145,15 @@ class GeminiLLM:
 
     def candidate_models(self) -> List[str]:
         """Daftar model Flash yang tersedia untuk key ini, urut prioritas:
-        stabil > preview, versi terbaru dulu, non-lite sebelum lite."""
-        if self.model:
-            return [self.model]
+        stabil > preview, lalu 'flash-lite' (paling cepat, kuota gratis terbesar)
+        sebelum 'flash', versi terbaru dulu. Model yang terakhir berhasil ditaruh
+        paling depan, tetapi model lain tetap dicoba bila ia gagal/timeout."""
+        forced = os.environ.get("GEMINI_MODEL")
+        if forced:
+            return [forced]
         if getattr(self, "_candidates", None):
+            if self.model in self._candidates:
+                return [self.model] + [m for m in self._candidates if m != self.model]
             return self._candidates
         resp = requests.get(f"{GEMINI_BASE}/models", headers=self._headers(),
                             params={"pageSize": 200}, timeout=20)
@@ -163,8 +170,8 @@ class GeminiLLM:
             ver = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
             ver = float(ver.group(1)) if ver else 0.0
             stable = not any(x in name for x in ("preview", "exp", "latest"))
-            cands.append(((stable, ver, "lite" not in name), name))
-        self._candidates = [n for _, n in sorted(cands, reverse=True)]
+            cands.append(((stable, "lite" in name, ver), name))
+        self._candidates = [n for _, n in sorted(cands, reverse=True)][:4]
         if not self._candidates:
             raise RuntimeError("Tidak ada model Gemini Flash yang tersedia untuk API key ini.")
         return self._candidates
@@ -179,18 +186,21 @@ class GeminiLLM:
             "generationConfig": {"temperature": temperature,
                                  "responseMimeType": "application/json"},
         }
-        errors = []
+        errors, t_start = [], time.time()
         for model in self.candidate_models():
+            if time.time() - t_start > 100:   # batas total agar UI tidak menunggu terlalu lama
+                errors.append("batas waktu total LLM terlampaui")
+                break
             url = f"{GEMINI_BASE}/models/{model}:generateContent"
             # Matikan / kecilkan mode "thinking" agar respons cepat
             b = json.loads(json.dumps(body))
             if "2.5" in model:
                 b["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0 if "pro" not in model else 128}
             elif re.search(r"gemini-[3-9]", model):
-                b["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
+                b["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "minimal" if "lite" in model else "low"}
             for attempt in range(retries + 2):
                 try:
-                    resp = requests.post(url, headers=self._headers(), json=b, timeout=(10, 75))
+                    resp = requests.post(url, headers=self._headers(), json=b, timeout=(10, self.read_timeout))
                 except requests.RequestException as e:
                     errors.append(f"{model}: {e}")
                     break
@@ -213,7 +223,7 @@ class GeminiLLM:
                 except Exception as e:
                     errors.append(f"{model}: respons tidak valid ({e})")
                     break
-                self.model = model             # kunci model yang berhasil
+                self.model = model             # model ini dicoba pertama kali berikutnya
                 self.last_error = None
                 return result
         self.last_error = " | ".join(errors)[-600:]
@@ -251,6 +261,11 @@ ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV_NS = "{http://arxiv.org/schemas/atom}"
 _last_arxiv_call = [0.0]
+_arxiv_blocked_until = [0.0]   # circuit breaker: arXiv menolak IP server (HTTP 429/403)
+
+
+class ArxivBlocked(RuntimeError):
+    pass
 
 
 def parse_arxiv_feed(xml_text: str) -> List[Dict]:
@@ -293,21 +308,21 @@ def build_arxiv_query(terms: List[str], mode: str = "and") -> str:
 
 def arxiv_request(search_query: str, max_results: int = 30, sort_by: str = "relevance") -> List[Dict]:
     """Satu request ke arXiv API (dengan jeda >= 3 detik antar request)."""
+    if time.time() < _arxiv_blocked_until[0]:
+        raise ArxivBlocked("arXiv sedang membatasi server ini (HTTP 429); dilewati sementara.")
     wait = 3.0 - (time.time() - _last_arxiv_call[0])
     if wait > 0:
         time.sleep(wait)
     params = {"search_query": search_query, "start": 0, "max_results": max_results,
               "sortBy": sort_by, "sortOrder": "descending"}
     headers = {"User-Agent": "ResearchIdeaExplorationAgent/2.0 (student project)"}
-    for attempt in range(2):
-        resp = requests.get(ARXIV_API, params=params, headers=headers, timeout=(8, 20))
-        _last_arxiv_call[0] = time.time()
-        if resp.status_code in (429, 503) and attempt == 0:
-            time.sleep(5)
-            continue
-        resp.raise_for_status()
-        return parse_arxiv_feed(resp.text)
-    return []
+    resp = requests.get(ARXIV_API, params=params, headers=headers, timeout=(6, 15))
+    _last_arxiv_call[0] = time.time()
+    if resp.status_code in (429, 403):
+        _arxiv_blocked_until[0] = time.time() + 15 * 60
+        raise ArxivBlocked(f"arXiv menolak request (HTTP {resp.status_code}, rate limit IP server)")
+    resp.raise_for_status()
+    return parse_arxiv_feed(resp.text)
 
 
 # ---- OpenAlex: sumber cadangan bila arXiv lambat/menolak (gratis, tanpa key) ----
@@ -387,7 +402,7 @@ def search_arxiv(keywords: List[str], max_results: int = 40) -> List[Dict]:
     return list(found.values())
 
 
-def search_arxiv_multi(queries: List[str], per_query: int = 25, budget_s: float = 30) -> List[Dict]:
+def search_arxiv_multi(queries: List[str], per_query: int = 25, budget_s: float = 20) -> List[Dict]:
     """Mode cari ide: beberapa query (masing-masing frasa -> AND kata).
     Berhenti bila total waktu melewati budget_s (server arXiv sedang lambat)."""
     found: Dict[str, Dict] = {}
@@ -470,6 +485,11 @@ GAP_CUES = re.compile(
     r"(?:has|have) not been|not yet|under-?explored|unexplored|insufficient|struggle[s]?|"
     r"fail[s]? to|bottleneck|gap[s]?|scarce|scarcity|low-resource|costly|expensive)\b", re.I)
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
+# Kalimat kontribusi ("this study proposes", "we present") bukan celah penelitian
+CONTRIB_CUES = re.compile(
+    r"\b(this (?:study|paper|work|chapter|article|research) (?:propose|present|introduce|develop|address)|"
+    r"we (?:propose|present|introduce|develop|address)|to address (?:this|these)|in this (?:paper|study|work|chapter))",
+    re.I)
 
 
 def mine_research_gaps(topic: str, papers: List[Dict], top_k: int = 8) -> List[Dict]:
@@ -479,7 +499,7 @@ def mine_research_gaps(topic: str, papers: List[Dict], top_k: int = 8) -> List[D
     for i, p in enumerate(papers):
         for s in _SENT_SPLIT.split(p["abstract"]):
             cues = GAP_CUES.findall(s)
-            if cues and 8 <= len(s.split()) <= 60:
+            if cues and 8 <= len(s.split()) <= 60 and not CONTRIB_CUES.search(s):
                 rows.append({"sentence": s.strip(), "cues": len(cues), "paper_idx": i,
                              "paper_title": p["title"], "link": p["link"], "year": p["year"]})
     if not rows:
@@ -710,7 +730,7 @@ class ResearchIdeaAgent:
         years = [int(p["year"]) for p in relevant if p["year"].isdigit()]
 
         step("4/5 Menyusun kandidat ide penelitian dengan LLM…", "analysis")
-        context = relevant[:15]
+        context = relevant[:12]
         ideas, idea_source, llm_error = [], "llm", None
         if self.llm.available and context:
             num_of = {p["link"]: i for i, p in enumerate(context, 1)}
