@@ -5,6 +5,7 @@ Butuh          :  folder artifacts/ (hasil notebook) + agent_core.py
 """
 import json
 import os
+import time
 
 import pandas as pd
 import streamlit as st
@@ -54,9 +55,10 @@ def load_agent(api_key: str):
     return ResearchIdeaAgent(ARTIFACTS, gemini_api_key=api_key)
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
-def cached_explore(_agent, key_flag, interest, n_ideas, constraints, level):
-    return _agent.explore(interest, n_ideas=n_ideas, constraints=constraints, level=level)
+@st.cache_resource
+def result_cache():
+    """Cache hasil (dibagi antar sesi) agar demo berikutnya instan."""
+    return {}
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -117,7 +119,7 @@ def show_keywords(kws):
 
 def show_paper(i, p):
     st.markdown(f"**{i}. [{p['title']}]({p['link']})**")
-    st.markdown(f"<span class='small'>{authors(p)} · {p['year']} · `{p['category']}` · "
+    st.markdown(f"<span class='small'>{authors(p)} · {p['year']} · `{p['category']}` · {p.get('source', 'arXiv')} · "
                 f"kemiripan <b>{p['similarity']:.3f}</b></span>", unsafe_allow_html=True)
     st.caption(p.get("snippet", ""))
 
@@ -165,16 +167,27 @@ with tab1:
     n_ideas = c3.number_input("Jumlah ide", 2, 5, 3)
 
     if st.button("🚀 Cari ide", type="primary", disabled=not interest.strip()):
-        with st.status("Agen sedang bekerja…", expanded=True) as status:
-            st.write("1️⃣ Memahami topik & menyusun query → 2️⃣ arXiv → 3️⃣ sub-topik & gap → "
-                     "4️⃣ generasi ide → 5️⃣ klasifikasi & referensi")
-            try:
-                st.session_state["explore"] = cached_explore(agent, bool(api_key), interest.strip(),
-                                                             int(n_ideas), constraints or "-", level)
-                status.update(label="Selesai ✔", state="complete", expanded=False)
-            except Exception as e:
-                status.update(label="Gagal", state="error")
-                st.error(f"Terjadi kesalahan: {e}")
+        ckey = ("explore", bool(api_key), interest.strip().lower(), int(n_ideas), constraints, level)
+        cache = result_cache()
+        if ckey in cache:
+            st.session_state["explore"] = cache[ckey]
+        else:
+            with st.status("Agen sedang bekerja…", expanded=True) as status:
+                t_start = time.time()
+
+                def progress(msg):
+                    status.update(label=msg)
+                    st.write(f"`{time.time() - t_start:5.1f}s` {msg}")
+
+                try:
+                    res = agent.explore(interest.strip(), n_ideas=int(n_ideas),
+                                        constraints=constraints or "-", level=level, progress=progress)
+                    cache[ckey] = st.session_state["explore"] = res
+                    status.update(label=f"Selesai dalam {res['elapsed']:.0f} detik ✔",
+                                  state="complete", expanded=False)
+                except Exception as e:
+                    status.update(label="Gagal", state="error")
+                    st.error(f"Terjadi kesalahan: {e}")
 
     r = st.session_state.get("explore")
     if r:
@@ -240,8 +253,10 @@ with tab1:
                         show_paper(j, p)
         st.download_button("⬇️ Unduh hasil (Markdown)", explore_to_markdown(r),
                            file_name="ide_penelitian.md", mime="text/markdown")
-        st.caption(f"⏱ {r['elapsed']:.1f} detik · klasifikator: {r['classifier']}"
-                   + (f" · LLM: {r['llm_model']}" if r.get("llm_model") else ""))
+        st.caption(f"⏱ {r['elapsed']:.1f} detik · sumber paper: {r.get('paper_source', 'arXiv')} · "
+                   f"klasifikator: {r['classifier']}" + (f" · LLM: {r['llm_model']}" if r.get("llm_model") else ""))
+        if r.get("timings"):
+            st.caption("Rincian waktu: " + " · ".join(f"{k} {v}s" for k, v in r["timings"].items()))
 
 # --------------------------------------------------------------------------- TAB 2
 with tab2:
